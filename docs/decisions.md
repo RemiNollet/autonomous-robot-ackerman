@@ -539,3 +539,66 @@ That leaves at least 6x on each side. With that same defect injected at export t
 **Consequence:** FR-14's equivalence check passes on the Mac. `tests/test_onnx_equivalence.py` enforces the tolerance on 300 images (100 per bucket) and skips without the checkpoint, dataset or ONNX stack; `perception/model/verify_onnx_equivalence.py` repeats the full-dataset measurement. A new checkpoint, or a torch, onnxscript or onnxruntime upgrade, calls for re-running that script. Not covered: ONNX Runtime on the VM (installed per ADR-28, different CPU) has not been compared against anything. This is an FP32 equivalence bound, not an acceptance criterion for INT8.
 
 **Artifacts:** `perception/model/verify_onnx_equivalence.py`, `tests/test_onnx_equivalence.py`.
+
+**Update — VM preprocessing check, closing the open item above.** Run once the VM was reachable. All 4000 dataset frames were streamed from the Mac to the VM, which ran the repository's own `preprocess.py` (byte-identical file on both machines, as is `cnn_input_config.json`) under the Ubuntu apt builds `perception_node` loads (`python3-pil 10.2.0-1ubuntu1.3`, `python3-numpy 1.26.4`, Python 3.12.3, Linux aarch64), compared with Pillow 12.3.0, numpy 2.2.6, Python 3.10.11 on the Mac. **Byte-identical on 4000/4000 frames at every stage:** decoded pixels, resized uint8 image, final float32 tensor. The same run with only the Mac side's standardization epsilon altered (`1e-6` to `1e-5`) reported 4000/4000 tensor mismatches, so the comparison does detect a difference. The node builds its image from raw `rgb8` bytes, not from a PNG: all dataset frames are RGB, and the existing tests asserting that path is byte-identical to the direct one pass on the VM (synthetic frames; the two real-image variants skip there). The VM therefore builds the same input tensor as the Mac, and the tolerance above is unchanged. This holds for these versions: a Pillow or numpy upgrade on either machine calls for repeating the comparison, which was a one-off script, not kept in the repository. Still not covered: ONNX Runtime inference on the VM.
+
+---
+
+## ADR-30 — INT8 static quantization: output layer kept in float, cost measured against ground truth
+
+**Context:** FR-15 and FR-16 require an INT8 version of the perception CNN and a comparison with FP32 on accuracy, latency and size (closed-loop behaviour is a separate task). Decided before this entry: static post-training quantization with `onnxruntime.quantization.quantize_static()`, QDQ format, per-channel weights, applied to ADR-28's exported file. Everything below that is a parameter was measured on this model and dataset first.
+
+**Data discipline.** Calibration draws from the train split only. Size, method and other choices were made on a selection set that never includes the test split: val (706 near-transition, 76 off-lane) plus 522 held-back train images away from any transition. Final numbers come from a report set: the test split (348 near, 36 off-lane) plus another 522 held-back train "away" images. The held-back sets exist because **val and test contain no away-from-transition pose at all** (a consequence of ADR-9's split: every valid val and test pose is within `L_usable` of a transition, at most 2.34 m and 0.75 m respectively); calibration never sees them, but the FP32 model did, in training. A render and its mirror twin always stay in the same set. Preprocessing is ADR-29's own code path.
+
+**Finding: quantizing every layer is dominated by the last one.** The graph's single output tensor holds three regression values (about ±1.2) and the confidence logit (about -9 to +19), so one INT8 scale covers all four: with the range MinMax picks on 1000 images, `[-9.4, 18.7]`, the step is 0.11 normalized units, i.e. **44 mm for e_y** and 3.2 degrees for e_psi. Leaving only that 128→4 layer in float cuts the mean INT8-vs-FP32 e_y difference by 75% (12.2 → 3.1 mm); doing the same for any other single layer changes it by at most a few percent. It also explains an odd result: with every layer quantized, accuracy got *worse* with more calibration images (e_y MAE delta +2.0 mm at 50, +3.4 mm at 1000), because a larger set meets a larger logit and coarsens the step.
+
+**Decision:**
+- **Output layer in float** (`nodes_to_exclude`), everything else INT8. The executed graph is 8 `QLinearConv`, 1 `QGemm`, 1 float `Gemm`.
+- **Calibration method:** Percentile at 99.999 (ONNX Runtime's default, pinned). Lower e_y delta than MinMax at every size, and better than 99.9, 99.99 and 100. Entropy at the available defaults is a no-op: every scale and zero point identical to MinMax.
+- **Activations:** `QInt8`. `QUInt8` gives bit-identical outputs and is 7-10% slower on this machine.
+- **Calibration size: 500**, seed 0, train only: 188 near-transition, 262 away, 50 off-lane. Stratified, because a uniform draw from train would hold about 18% near-transition valid poses against the loop's 41.8% (ADR-18). Off-lane at its 10% dataset share.
+
+**Calibration convergence** (selection set, INT8 minus FP32 MAE, mean ± std over 5 draws):
+
+| Images | e_y (mm) | e_psi (deg) | curvature (1/m) |
+|---|---|---|---|
+| 50 | +0.07 ± 0.12 | -0.007 ± 0.002 | +0.00015 |
+| 100 | +0.14 ± 0.15 | -0.008 ± 0.006 | +0.00020 |
+| 200 | +0.16 ± 0.08 | -0.004 ± 0.003 | +0.00015 |
+| 500 | +0.26 ± 0.08 | -0.004 ± 0.004 | +0.00014 |
+| 1000 | +0.25 ± 0.08 | -0.000 ± 0.003 | +0.00012 |
+
+The e_y delta stops moving at 500 and the spread between draws roughly halves after 100. The whole size effect is under 1% of the FP32 error (24.7 mm on this set), so size matters far less than which layers are quantized. The slightly lower delta at 50 was not chosen: it is noisier, and picking it would be picking the luckiest number.
+
+**Accuracy against ground truth** (M2's `physical_metrics()` and ADR-18's curvature `mae()`; the FP32 figures on the test split reproduce M2's `results.md`):
+
+| Set | Model | e_y MAE / p95 (mm) | e_psi MAE / p95 (deg) | curvature MAE (1/m) | confidence accuracy |
+|---|---|---|---|---|---|
+| near transition (test, 348) | FP32 | 21.59 / 53.05 | 3.319 / 7.538 | 0.0214 | 1.000 |
+| | INT8 | 22.09 / 55.56 | 3.271 / 7.438 | 0.0219 | 1.000 |
+| | INT8, every layer | 24.49 / 63.60 | 3.382 / 7.638 | 0.0227 | 1.000 |
+| away (held back, 522) | FP32 | 15.11 / 40.47 | 0.989 / 2.511 | 0.0136 | 1.000 |
+| | INT8 | 15.47 / 39.50 | 1.025 / 2.569 | 0.0136 | 1.000 |
+| | INT8, every layer | 19.25 / 46.63 | 1.221 / 3.005 | 0.0146 | 1.000 |
+| off-lane (test, 36) | all three | — | — | — | 1.000 |
+
+No `valid` flag differs between FP32 and INT8 on any set. As in ADR-11 finding 5, these are in-distribution numbers, not generalization.
+
+**Systematic shift: present, small.** On near-transition e_y, and on e_psi and curvature in both buckets, the mean signed INT8-FP32 difference keeps its sign across all 5 calibration draws, so it belongs to the quantized network rather than to the images chosen. Away-from-transition e_y changes sign between draws: noise. Sizes are at most 2.4% of the FP32 error for that output: e_y `-0.36 mm` near transitions (`+0.06` away), e_psi `-0.009` and `-0.006` degrees, curvature `+0.0001` near and `-0.0003` away.
+
+**Tail: the thing to watch.** Per frame, INT8 differs from FP32 in e_y by 2 mm at the median and about 10 mm at p95, but up to `45 mm` near transitions and `70 mm` away from them. Mirror twins show the same effect, so it is tied to image content, and these are mostly frames where FP32 was already weak. p99 error against truth barely moves (95 → 97 mm near, 81 → 83 mm away) and the near-transition maximum is unchanged (169 → 170 mm), but **the worst-case e_y error on the away set grows from 113 to 145 mm**.
+
+**Latency — Apple M1 (ARM64, NEON) numbers, NOT Raspberry Pi 5 numbers.** ONNX Runtime CPU, batch 1, inference only (no preprocessing), n=1000 per model and setting after warm-up, on AC power. The machine was never idle (1-minute load roughly 3.5 to 7); the table is one of the quieter runs.
+
+| Threads | FP32 mean ± std (ms) | INT8 mean ± std (ms) | median speed-up |
+|---|---|---|---|
+| default | 0.463 ± 0.046 | 0.160 ± 0.016 | 2.87x |
+| 1 | 1.121 ± 0.019 | 0.376 ± 0.009 | 2.99x |
+
+Across four runs the median speed-up was 2.87x to 3.09x with default threads and 2.98x to 3.03x with one. The INT8 median barely moved (0.157 to 0.158 ms, default threads); FP32's rose from 0.452 to 0.489 ms in the most loaded run. Read it as "about 3x".
+
+**Size:** FP32 `1,707,307` bytes, INT8 `461,704` bytes, **3.70x** smaller (quantizing the last layer too would save under 1 kB more).
+
+**Consequence:** `perception/model/quantize_onnx.py` writes the INT8 model (git-ignored, with checkpoint md5 and calibration settings in its metadata); `benchmark_int8.py` reproduces these accuracy, latency, size and convergence numbers; of the comparisons behind the choices, calibration method, activation accuracy and the every-layer variant are repeatable through its `--convergence` options, while the percentile values, the leave-one-layer-out test, the `QUInt8` timing and the per-draw check of the shift's sign were one-off runs. A new checkpoint or an ONNX Runtime upgrade calls for re-running both. Not covered: closed-loop behaviour, any Raspberry Pi figure, INT8 inference on the VM. The frame-to-frame differences and the longer tail are what the closed-loop comparison should look at.
+
+**Artifacts:** `perception/model/quantize_onnx.py`, `perception/model/benchmark_int8.py`, `tests/test_quantize_onnx.py`.
