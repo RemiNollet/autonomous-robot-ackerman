@@ -508,3 +508,34 @@ With `c2 = 0` on v0, these two formulations are **numerically identical** — th
 - **Artifact tracking:** `.onnx` files are added to `.gitignore` (only `*.onnx.tmp` was excluded before), consistent with the existing checkpoint exclusion — regeneration is documented in the M4 pipeline write-up (task 7) instead.
 
 **Consequence:** nothing can run yet — `onnx` is absent on both machines; installing the pinned versions above is the first implementation step, not part of this investigation. Pillow differs between Mac (12.3.0) and VM (10.2.0); whether that affects preprocessing output bit-for-bit is unverified and matters for task 3's equivalence tolerance, not this export step.
+
+---
+
+## ADR-29 — ONNX export equivalence: the difference is float32 noise, tolerance set per output
+
+**Context:** FR-14 requires PyTorch and ONNX Runtime outputs to coincide within tolerance; ADR-28 left the check, and the tolerance, to this task. Measured on the real checkpoint (md5 `44d7c52202ba013cd86a7c12b971d402`) over **all 4000 images** of `data/dataset_v0`, not a sample: 1508 near a curvature transition (`dist_to_next_transition <= L_usable`, ADR-18's definition, 41.8% of the loop), 2092 away from one, 400 off-lane. The same preprocessed tensor goes into both backends. Mac (Apple M1), torch 2.13.0, onnxruntime 1.23.2 (CPU provider), opset 20 — which loads and runs, closing ADR-28's compatibility check. Note that every test and val sample is near-transition or off-lane (ADR-9's split): a test-split-only comparison would never have exercised the away-from-transition case.
+
+**Measured** (absolute difference on the network's own outputs: normalized units, confidence as a logit):
+
+| Output | max | mean | max near | max away | max off-lane | max, physical |
+|---|---|---|---|---|---|---|
+| e_y | `6.56e-7` | `6.07e-8` | `4.17e-7` | `6.56e-7` | `3.80e-7` | `2.6e-7 m` |
+| e_psi | `3.24e-7` | `6.81e-8` | `2.98e-7` | `3.24e-7` | `3.20e-7` | `1.6e-7 rad` |
+| kappa | `3.58e-7` | `7.04e-8` | `3.58e-7` | `3.58e-7` | `3.28e-7` | `1.2e-7 1/m` |
+| conf logit | `7.15e-6` | `9.61e-7` | `4.77e-6` | `4.77e-6` | `7.15e-6` | — |
+
+No dependence on transition proximity, no discrete jumps (max is at most 2.8x the 99th percentile on every output), and no `valid` flag flips at the 0.5 confidence threshold (the closest sample sits 0.15 away from it).
+
+**Source: float32 rounding in general, not BatchNorm fusion specifically.** The expectation going in was that the exporter's BatchNorm-into-Conv fusion would explain most of the difference. It does not. Mean difference on e_y: fusion alone (PyTorch, fused vs unfused) `5.7e-8`; change of runtime alone (an ONNX export that keeps BatchNorm, vs PyTorch) `5.2e-8`; both together (the shipped file) `6.1e-8`. The other outputs behave the same way. Any change to the order of float32 evaluation produces the whole magnitude, so removing fusion would not shrink it. The exporter's fused weights match PyTorch's own fusion to about one float32 rounding step, and the two fully-connected layers' weights are bit-identical to the checkpoint. Against a float64 evaluation of the same network, neither backend is the inaccurate one: ONNX's mean error is slightly lower than PyTorch's on all four outputs (e_y `4.4e-8` vs `4.6e-8`), and their maxima are within about 10% of each other, in both directions. Also measured: ONNX Runtime's output depends on its intra-op thread count (up to `3.0e-7`, logit `2.9e-6`, one thread vs default), while PyTorch's did not (1 vs 4 threads, identical). Bit-exactness is therefore not a usable criterion.
+
+**Decision:** per-output absolute tolerance — **e_y `4e-6`, e_psi `5e-6`, kappa `4e-6`, conf logit `7e-5`** (physically `1.6e-6 m`, `2.5e-6 rad`, `1.3e-6 1/m`). Rule: the geometric mean of two measured bounds, rounded to one significant figure.
+- Noise envelope, the largest difference across every legitimate float32 variant measured (ONNX Runtime at 1, 2, 3, 4, 6 and 8 threads, fusion on and off, either runtime): `6.6e-7`, `5.7e-7`, `5.5e-7`, `9.5e-6`. This includes variants measured once during the investigation that the committed script does not repeat.
+- Smallest injected export defect, BatchNorm's epsilon dropped in the last conv layer only (250 images): `2.8e-5`, `3.7e-5`, `3.3e-5`, `5.6e-4`.
+
+That leaves at least 6x on each side. With that same defect injected at export time, the committed test fails on all four outputs.
+
+**Preprocessing across machines: not part of this tolerance, and still open.** Both backends receive the identical tensor in one process, so a Pillow or numpy difference cannot reach this comparison; padding the tolerance for it would only blunt the test. The separate question is whether the VM builds the same input tensor as the Mac. Version effect: ruled out on the Mac — Pillow 10.2.0 + numpy 1.26.4 (the VM's versions) against 12.3.0 + 2.2.6 give byte-identical decoded pixels, resized images and float32 tensors on all 4000 frames. Build effect (the VM's own Linux/aarch64 Pillow and numpy): not measured, the VM was unreachable. Open until the same stage-by-stage hash comparison runs there.
+
+**Consequence:** FR-14's equivalence check passes on the Mac. `tests/test_onnx_equivalence.py` enforces the tolerance on 300 images (100 per bucket) and skips without the checkpoint, dataset or ONNX stack; `perception/model/verify_onnx_equivalence.py` repeats the full-dataset measurement. A new checkpoint, or a torch, onnxscript or onnxruntime upgrade, calls for re-running that script. Not covered: ONNX Runtime on the VM (installed per ADR-28, different CPU) has not been compared against anything. This is an FP32 equivalence bound, not an acceptance criterion for INT8.
+
+**Artifacts:** `perception/model/verify_onnx_equivalence.py`, `tests/test_onnx_equivalence.py`.
