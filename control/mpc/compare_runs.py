@@ -107,6 +107,14 @@ def node_logs(arm_dir: str) -> dict:
     if totals:
         out["mpc solves"], out["solve failures"] = map(int, totals[-1])
         out["fallback warnings"] = mpc.count("unhealthy")
+    # mpc_node logs one window of solve times every 2 s.
+    windows = np.array(re.findall(
+        r"mean=([0-9.]+) p95=([0-9.]+) max=([0-9.]+)", mpc), dtype=float)
+    if len(windows):
+        out["mpc solve ms (mean of windows)"] = float(windows[:, 0].mean())
+        out["mpc solve ms p95 (median window)"] = float(
+            np.median(windows[:, 1]))
+        out["mpc solve ms (max)"] = float(windows[:, 2].max())
     for stage in ("preprocess", "forward"):
         values = [float(v) for v in re.findall(
             rf"{stage} ([0-9.]+) ms \|", perception)]

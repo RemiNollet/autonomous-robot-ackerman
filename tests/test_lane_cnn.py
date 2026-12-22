@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 torch = pytest.importorskip("torch")
 from torch.utils.data import DataLoader, Subset  # noqa: E402
 
-from perception.model.dataset import LaneDataset  # noqa: E402
+from perception.model.dataset import LABELS_CSV, LaneDataset  # noqa: E402
 from perception.model.lane_cnn import (  # noqa: E402
     IN_CHANNELS, IN_HEIGHT, IN_WIDTH, LaneCNN, count_macs, count_params,
 )
@@ -71,6 +71,8 @@ def test_width_mult_actually_scales_capacity():
         "(96 * 0.25 = 24)")
 
 
+@pytest.mark.skipif(not os.path.exists(LABELS_CSV),
+                    reason="dataset not generated locally")
 def test_overfit_eight_samples_below_1en3():
     """Sanity check on the training loop + model, not a realistic training
     config: 8 real samples, 200 steps, loss should collapse near zero.

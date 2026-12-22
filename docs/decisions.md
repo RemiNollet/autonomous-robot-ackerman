@@ -669,3 +669,46 @@ With `sim_server.py` started with no `--model`, a live camera frame on the VM is
 **Consequence:** the default sim is in distribution, so M3's and ADR-31's closed-loop results apply to it. The demo view is darker away from the start again. `docs/Robot_demo1.mp4`, linked from the README, was recorded under the demo light and no longer looks like what a clone shows. A brighter presentation scene must be passed explicitly with `--model` and never become the default. The model's sensitivity to lighting is not addressed: that needs lighting variation in the training data (ADR-11 finding 6).
 
 **Artifacts:** `sim/models/car.xml`, `tests/test_default_scene.py`.
+
+---
+
+## ADR-33 — No pruning in M4 (recorded when the pipeline was documented)
+
+**Context:** M4 optimized the perception CNN by INT8 quantization only. No entry in this log recorded why pruning was not part of it; the gap was found while writing the pipeline documentation, and this entry is dated to that point, not backdated. No pruning experiment was run, so nothing here is a measured comparison.
+
+**Reasons:**
+- The model was already small before any optimization: 417,940 parameters and 33.2 M MACs (`count_params`/`count_macs`), sized by hand in M2.
+- INT8 alone gave a 3.70x smaller file and about 3x faster inference on the Mac (ADR-30) with no measurable closed-loop cost (ADR-31). In the live chain on the VM the INT8 forward pass takes 0.63 ms against a 40 ms camera period, so inference latency is not what limits this system.
+- Zeroing individual weights does not make the dense convolution kernels of ONNX Runtime's CPU provider faster.
+- Removing whole channels would change the architecture: retraining, a new export and calibration, and the closed-loop comparison again.
+
+**Decision:** no pruning.
+
+**Consequence:** what pruning would have gained on this model is unknown. Revisit if a target measurement (no Raspberry Pi figure exists yet) shows inference too slow, or if the model grows for a harder domain.
+
+---
+
+## ADR-34 — Model files are distributed as a GitHub Release; the dataset is regenerated, not distributed
+
+**Context:** checkpoints, ONNX files and the dataset are git-ignored, so a fresh clone cannot run the chain. Measured while testing the reproduce steps on a fresh clone:
+- The three dataset scripts rebuild `labels.csv` and `labels_v0_pointwise.csv` byte-identically and all 4000 images pixel-identically, on the Mac that made the originals.
+- `train.py --skip-ablation` in that clone reproduced the checkpoint bit for bit (md5 `44d7c52202ba013cd86a7c12b971d402`, MPS, 8.3 min).
+- The exported ONNX files carry node metadata with stack traces that include the exporting machine's home directory (75 lines in the FP32 file, 40 in INT8).
+
+**Decision:**
+- Release tag `models-v1` with four files: the checkpoint, the ADR-14 baseline checkpoint that `analyze_adr18_retrain.py` compares against, and the FP32 and INT8 ONNX files.
+- `tools/prepare_release.py` builds the bundle. It removes the ONNX node metadata, requires bit-identical ONNX Runtime outputs on 20 random inputs, and rejects any file containing a home-directory path.
+- SHA-256 sums are tracked in `docs/models.sha256`, so a download is checked against the repository and not against the release page.
+- The dataset is not published.
+
+**Consequence:** the released ONNX files are not byte-identical to the ones ADR-28 and ADR-30 measured (1,679,751 and 445,445 bytes against 1,707,307 and 461,704), only identical in outputs. Exact reproduction of the dataset and training has been checked on one machine only. A new checkpoint needs a new tag and new sums. The release itself has to be published by hand.
+
+---
+
+## ADR-35 — The demo video is re-rendered offline from a logged run
+
+**Context:** the earlier demo video was recorded with the live viewer under a brighter light, which ADR-32 showed puts the model out of distribution. The dataset lighting is correct for the camera but leaves the far end of the track hard to see in an external view.
+
+**Decision:** `tools/record_run.py` logs, on the VM, the camera frames perception received with odometry, lane state and commands. `tools/render_demo_video.py` then renders, on the Mac, a chase view from the logged poses with one added light. The inset shows the logged frames unchanged, and a caption burned into the video says which is which.
+
+**Consequence:** the chase view is a visualization of a real run, not footage of what the simulator drew during it. The camera input is the real one. `docs/Robot_demo1.mp4` is no longer linked from the README.

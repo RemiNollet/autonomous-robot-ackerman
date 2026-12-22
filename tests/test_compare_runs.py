@@ -57,9 +57,11 @@ def test_tracking_and_perception_errors_are_split_by_bucket():
 
 def test_node_logs_give_totals_fallbacks_and_timing(tmp_path):
     (tmp_path / "mpc.log").write_text(
-        "50 solves (0 failures) | x\n"
+        "50 solves (0 failures) | solve+callback (ms) mean=1.000 "
+        "p95=1.500 max=2.000\n"
         "/lane_state unhealthy (stale, age=200.0 ms)\n"
-        "900 solves (2 failures) | x\n")
+        "900 solves (2 failures) | solve+callback (ms) mean=2.000 "
+        "p95=2.500 max=6.000\n")
     (tmp_path / "perception.log").write_text(
         "50 msgs | preprocess 0.50 ms | forward 2.00 ms | publish 0.1 ms\n"
         "50 msgs | preprocess 0.70 ms | forward 4.00 ms | publish 0.1 ms\n")
@@ -68,3 +70,6 @@ def test_node_logs_give_totals_fallbacks_and_timing(tmp_path):
     assert out["fallback warnings"] == 1
     assert out["forward ms (median)"] == pytest.approx(3.0)
     assert out["preprocess ms (median)"] == pytest.approx(0.6)
+    assert out["mpc solve ms (mean of windows)"] == pytest.approx(1.5)
+    assert out["mpc solve ms p95 (median window)"] == pytest.approx(2.0)
+    assert out["mpc solve ms (max)"] == pytest.approx(6.0)

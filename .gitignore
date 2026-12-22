@@ -58,3 +58,6 @@ MUJOCO_LOG.TXT
 
 # --- Env / secrets ---
 .env
+
+# --- Release bundle built by tools/prepare_release.py ---
+release/

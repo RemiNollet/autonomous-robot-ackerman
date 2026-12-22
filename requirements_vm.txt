@@ -21,6 +21,8 @@ numpy
 # not here. Pin loosely against requirements-sim.txt's Mac-side torch==2.13.0
 # -- exact patch match isn't required for inference-only CPU use, but keep
 # the major version aligned if this ever needs bumping.
+# On ARM64 install it first from the CPU index (README.md, "Reproduce"):
+# the default package pulls several gigabytes of CUDA libraries.
 torch==2.13.0
 pillow
 
@@ -40,8 +42,7 @@ mujoco==3.12.0
 # per docs/decisions.md's M3 OCP task), so there's no version pin to give
 # here beyond noting the installed version was 0.5.1 at the time this was
 # written. Not resolvable via a plain `pip install -r` on a fresh VM --
-# see docs/decisions.md's M3 OCP formulation task for the acados
-# clone+build+install steps.
+# the clone, build and install steps are in README.md ("Reproduce").
 
 # M4 (docs/decisions.md ADR-28): ONNX Runtime for the perception model's
 # inference path, pinned to the same version as requirements-sim.txt.
