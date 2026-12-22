@@ -218,7 +218,7 @@ def test_project_to_pixel_matches_rendered_markers():
 
     def measure_centroid(pixels):
         # Hue-ratio test, not an absolute-brightness threshold: MuJoCo shades
-        # the marker with the scene's directional light, so its apparent
+        # the marker with the scene's lights, so its apparent
         # brightness swings a lot with vehicle heading (a fixed magenta
         # material rendered as RGB (105, 0, 105) at one heading and (230, 5,
         # 230) at another) -- a brightness cutoff either misses the marker

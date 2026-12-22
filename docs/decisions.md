@@ -641,3 +641,31 @@ Across four runs the median speed-up was 2.87x to 3.09x with default threads and
 **Consequence:** in this simulator and in nominal driving, INT8 shows no closed-loop cost. FP32 PyTorch stays the default. `control/mpc/compare_runs.py` reproduces the table and the replay from the run logs, which are on the VM (`~/m4_runs`), not in git. The launch script, the lighting comparison, the M3-split ratio, the tail-pose count and the dropout scoring were one-off scripts, not kept in the repository. Still open: the large-offset tail; the default scene's lighting; any Raspberry Pi figure; right turns, which this left-turn-only loop never exercises in closed loop.
 
 **Artifacts:** `carsim_bridge/carsim_bridge/perception_node.py`, `carsim_bridge/carsim_bridge/perception_inference.py`, `control/mpc/compare_runs.py`, `tests/test_perception_inference.py`, `tests/test_perception_node.py`, `tests/test_compare_runs.py`.
+
+---
+
+## ADR-32 — The simulator's default lighting is the dataset's lighting again
+
+**Context:** ADR-31 found that the default scene no longer rendered what the perception model was trained on, and worked around it by passing the earlier scene file by hand. A fresh clone therefore ran the model out of distribution.
+
+**What diverged:** one light element in `sim/models/car.xml`. The dataset was rendered with a spotlight (MuJoCo's default light type; diffuse 0.9, specular 0.1, no ambient). Commit `a8535b5` (Sep 17) made it directional with ambient 0.3, diffuse 0.8, specular 0.2. The two compiled models differ in exactly four fields, all on that light. There is no separate data-collection scene: `render_dataset_images.py` and `sim_server.py` read the same file, so re-running the renderer after that commit would also have produced a different dataset.
+
+**Since when and why:** a deliberate change "for the first MVP demo", committed with the chase camera. The spotlight really does leave the far track dark: mean brightness of the CNN's crop in the dataset is 65 of 255 within 3 m of the origin and about 20 beyond 6 m, on a track reaching 14.2 m. The change did not account for the model's camera reading the same light.
+
+**Decision:** restore the original light. Not taken: keeping the bright light and regenerating the dataset and retraining (invalidates the checkpoint, the ONNX and INT8 files and the numbers in ADR-29 to ADR-31), or adding a second scene file for demos (a copy of the whole scene that can drift).
+
+**Guard:** `tests/test_default_scene.py` pins the light, and where the dataset exists renders 40 of its poses, near to far, and compares them with the stored images. It failed on the demo light (9.4 of 255 on the first frame) and passes now.
+
+**Verified**, same check before and after (2000 base dataset poses rendered with the default scene, FP32 model, M2's `physical_metrics()`):
+
+| Default scene | before | after |
+|---|---|---|
+| frames byte-identical to the dataset | 0/2000 | 2000/2000 |
+| off-lane views judged `valid` | 25/200 | **1/200** |
+| e_y MAE near / away from a transition (mm) | 28.4 / 20.3 | 26.0 / 16.3 |
+
+With `sim_server.py` started with no `--model`, a live camera frame on the VM is 0.35 of 255 from the dataset's scene and 9.36 from the demo-light one. **Closed loop**, 3 laps with every default, against the first 3 laps of ADR-31's two FP32 runs: |e_y| mean 17.28 mm (17.19, 17.27), max 68.46 (68.06, 68.65); perception e_y error near/away 31.56/13.19 mm (31.24-31.54 / 13.13-13.14); no solve failure, no invalid frame. Four staleness warnings, all within one 30 ms stall.
+
+**Consequence:** the default sim is in distribution, so M3's and ADR-31's closed-loop results apply to it. The demo view is darker away from the start again. `docs/Robot_demo1.mp4`, linked from the README, was recorded under the demo light and no longer looks like what a clone shows. A brighter presentation scene must be passed explicitly with `--model` and never become the default. The model's sensitivity to lighting is not addressed: that needs lighting variation in the training data (ADR-11 finding 6).
+
+**Artifacts:** `sim/models/car.xml`, `tests/test_default_scene.py`.
