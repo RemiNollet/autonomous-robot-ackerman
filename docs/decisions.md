@@ -602,3 +602,42 @@ Across four runs the median speed-up was 2.87x to 3.09x with default threads and
 **Consequence:** `perception/model/quantize_onnx.py` writes the INT8 model (git-ignored, with checkpoint md5 and calibration settings in its metadata); `benchmark_int8.py` reproduces these accuracy, latency, size and convergence numbers; of the comparisons behind the choices, calibration method, activation accuracy and the every-layer variant are repeatable through its `--convergence` options, while the percentile values, the leave-one-layer-out test, the `QUInt8` timing and the per-draw check of the shift's sign were one-off runs. A new checkpoint or an ONNX Runtime upgrade calls for re-running both. Not covered: closed-loop behaviour, any Raspberry Pi figure, INT8 inference on the VM. The frame-to-frame differences and the longer tail are what the closed-loop comparison should look at.
 
 **Artifacts:** `perception/model/quantize_onnx.py`, `perception/model/benchmark_int8.py`, `tests/test_quantize_onnx.py`.
+
+---
+
+## ADR-31 — Closed loop, FP32 vs INT8: no measurable tracking difference in nominal driving; the large-offset tail stays untested
+
+**Context:** FR-16 requires the FP32/INT8 comparison to include closed-loop behaviour. ADR-30 measured static images only, and left a per-frame tail (worst-case e_y error on the away set 113 → 145 mm) for this comparison.
+
+**Backend switch.** `perception_node` gains two ROS parameters, `backend` (`'torch'`, the default, or `'onnx'`) and `onnx_path`. An ONNX Runtime session is wrapped in `LaneCNN`'s calling convention, so `run_inference()` and preprocessing are the same code for both. `onnxruntime` is imported inside `load_onnx_model`, a deliberate exception to the imports-at-top convention: the default process must not load it (a test asserts this). Default behaviour is unchanged, startup log line included. An unknown backend, or `onnx` without a model file, refuses to start.
+
+**Finding before running: the default sim no longer renders what the model was trained on.** Commit `a8535b5` (Sep 17) replaced the scene's light, after the dataset was rendered and after the M3 runs (Sep 14). The previous scene reproduces the dataset 2000/2000 frames byte for byte; the current one matches none. FP32 over the 2000 base poses, previous → current scene: e_y MAE near/away a transition 26.0/16.3 → 28.4/20.3 mm, curvature 0.026/0.014 → 0.031/0.023 1/m, off-lane views judged valid 1/200 → 25/200. INT8 behaves the same in both. **All runs below use the previous scene** (`git show a8535b5^:sim/models/car.xml`, passed with `sim_server.py --model`); live frames on the VM match it (mean pixel difference 0.35/255, against 9.4 for the current scene). The lighting is not changed by this entry. No other behaviour change on the headless path since M3 was found (the runtime diffs are log text, line splits, unused variables and viewer flags).
+
+**Method.** M3's launch sequence, `chain_monitor.py --laps 24`, four arms back to back: FP32 PyTorch, FP32 ONNX Runtime, INT8 ONNX Runtime (ADR-30's model), FP32 PyTorch again. The FP32 ONNX arm separates the change of runtime from quantization; the two PyTorch arms give run-to-run noise, from that single pair. Mac on AC and kept awake, no sleep or display event, simulator real-time factor 1.00-1.01.
+
+| 24 laps each | FP32 torch | FP32 ONNX | INT8 ONNX | FP32 torch (again) | M3 (Sep 14) |
+|---|---|---|---|---|---|
+| \|e_y\| mean (mm) | 17.11 | 17.04 | 17.22 | 17.27 | 17.2 |
+| \|e_y\| p99 (mm) | 65.5 | 65.1 | 65.0 | 66.3 | — |
+| \|e_y\| max (mm) | 68.1 | 67.8 | 67.5 | 68.7 | 68.9 |
+| \|e_y\| max, away from transition (mm) | 58.7 | 58.6 | 57.5 | 58.8 | — |
+| \|e_psi\| max (deg) | 5.39 | 5.39 | 5.36 | 5.40 | 5.81 |
+| solve failures | 0 | 0 | 0 | 0 | 0 |
+| invalid frames | 0 | 0 | 0 | 0 | — |
+| staleness fallback warnings | 9 | 3 | 2 | 1 | 32 |
+
+**The M3 baseline reproduces**, including its curvature near/far error ratio computed with M3's own split (nearest join < 2.42 m): 0.0184/0.0106 1/m, ratio 1.74, against M3's 0.0184-0.0186 / 0.0104-0.0112.
+
+**INT8 is stable and its tracking is not distinguishable from FP32's.** Its mean |e_y| lies between the two identical FP32 runs; its p99 and maximum are slightly below all FP32 runs. Its *perception* error against truth is slightly worse (ADR-18 split, e_y near/away 31.70/13.40 mm against 31.43-31.51/13.12-13.16; curvature away 0.0104 against 0.0098 1/m), too little to show in tracking.
+
+**Identical-frame replay.** The poses logged in the FP32 run (27,032) and in the INT8 run (27,022) were re-rendered, and both ONNX models run on the same frames: |INT8 - FP32| in e_y 1.8 mm mean, p99 at most 9.9 mm, maximum 14.9 mm, no frame above 20 mm, no `valid`-flag disagreement. Curvature has a signed offset of -0.0005 1/m on both pose sets, about 0.2% of the track's curvature. Replayed frames are close to, not identical to, the live ones (median 3.5 to 3.7 mm in e_y from what the node published: the pose is logged on receipt, not at capture).
+
+**The tail is not tested, by construction.** Of 1414 dataset poses checked (valid, not used for calibration), the 21 where INT8 and FP32 differ by more than 20 mm all have |e_y| of at least 0.133 m; the closed loop never exceeded 0.069 m. These runs neither confirm nor refute ADR-30's worst case: it belongs to large-offset poses, which arise only in a disturbance or a recovery, and no current harness produces one. **Open.**
+
+**Dropout test** (M3's 27 scripted trials, same scene): FP32 26/27, INT8 25/27, no solve failures. Every miss is the 140 ms staleness trial crossing the 150 ms threshold (age about 170 ms once the pipeline's own lag is added), the boundary case M3 documented. One versus two of three boundary trials is not a difference three repetitions can resolve.
+
+**Timing on the VM, in the live chain** (median forward pass; not a Raspberry Pi): FP32 torch 3.7 and 3.3 ms, FP32 ONNX 2.0 ms, INT8 0.63 ms. ONNX Runtime's INT8 output on the VM is bit-identical to the Mac's (200 frames), which closes ADR-30's "INT8 inference on the VM" item.
+
+**Consequence:** in this simulator and in nominal driving, INT8 shows no closed-loop cost. FP32 PyTorch stays the default. `control/mpc/compare_runs.py` reproduces the table and the replay from the run logs, which are on the VM (`~/m4_runs`), not in git. The launch script, the lighting comparison, the M3-split ratio, the tail-pose count and the dropout scoring were one-off scripts, not kept in the repository. Still open: the large-offset tail; the default scene's lighting; any Raspberry Pi figure; right turns, which this left-turn-only loop never exercises in closed loop.
+
+**Artifacts:** `carsim_bridge/carsim_bridge/perception_node.py`, `carsim_bridge/carsim_bridge/perception_inference.py`, `control/mpc/compare_runs.py`, `tests/test_perception_inference.py`, `tests/test_perception_node.py`, `tests/test_compare_runs.py`.
