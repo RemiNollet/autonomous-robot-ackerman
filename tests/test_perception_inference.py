@@ -8,7 +8,9 @@ where a full ROS2 graph is buildable. Node-level tests (construction,
 publishing) are in tests/test_perception_node.py and are VM-only.
 """
 
+import hashlib
 import os
+import subprocess
 import sys
 
 import numpy as np
@@ -25,8 +27,10 @@ torch = pytest.importorskip("torch")
 
 from carsim_bridge import protocol as P  # noqa: E402
 from carsim_bridge.perception_inference import (  # noqa: E402
-    distribution_stats, load_model, ros_image_to_pil, run_inference,
+    distribution_stats, load_model, load_onnx_model, ros_image_to_pil,
+    run_inference,
 )
+from perception.model.export_onnx import export_onnx  # noqa: E402
 from perception.model.lane_cnn import LaneCNN  # noqa: E402
 from perception.model.preprocess import preprocess  # noqa: E402
 
@@ -179,3 +183,43 @@ def test_distribution_stats_matches_hand_computed_values():
     assert stats["p95"] == pytest.approx(95.05)
     assert stats["max"] == pytest.approx(100.0)
     assert stats["std"] == pytest.approx(np.std(np.arange(1, 101)))
+
+
+def test_onnx_backend_gives_the_torch_answer_through_the_same_path(tmp_path):
+    """ADR-31's opt-in backend must differ from the default only in the
+    forward pass: same run_inference(), same preprocessing, same output
+    handling. Checked with a random-init network exported to ONNX."""
+    for name in ("onnx", "onnxscript", "onnxruntime"):
+        pytest.importorskip(name)
+    ckpt = str(tmp_path / "ckpt.pt")
+    torch.manual_seed(0)
+    torch.save({"state_dict": LaneCNN(width_mult=1.0).state_dict(),
+                "width_mult": 1.0}, ckpt)
+    with open(ckpt, "rb") as f:
+        md5 = hashlib.md5(f.read()).hexdigest()
+    onnx_path = str(tmp_path / "model.onnx")
+    export_onnx(ckpt, onnx_path, expected_md5=md5)
+
+    img = _make_test_image()
+    device = torch.device("cpu")
+    reference = run_inference(load_model(ckpt, device), img, device)[:4]
+    other = run_inference(load_onnx_model(onnx_path), img, device)[:4]
+
+    assert other == pytest.approx(reference, abs=1e-5)
+
+
+def test_load_onnx_model_raises_on_a_missing_file():
+    with pytest.raises(FileNotFoundError):
+        load_onnx_model("/definitely/does/not/exist/model.onnx")
+
+
+def test_default_backend_does_not_load_onnxruntime():
+    """The default node must start exactly as before ADR-31, including on a
+    machine without ONNX Runtime. Needs a fresh interpreter: other tests in
+    this run have already imported it."""
+    root = os.path.join(os.path.dirname(__file__), "..")
+    code = (
+        "import sys; sys.path[:0] = [sys.argv[1], sys.argv[1] + "
+        "'/carsim_bridge']; import carsim_bridge.perception_inference; "
+        "assert 'onnxruntime' not in sys.modules")
+    subprocess.run([sys.executable, "-c", code, root], check=True)

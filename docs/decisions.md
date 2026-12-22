@@ -490,3 +490,225 @@ With `c2 = 0` on v0, these two formulations are **numerically identical** — th
 **Consequence:** `mpc_node.py`'s `on_lane_state` now health-gates before solving; `_decay_delta()` is the one shared fallback primitive both ADR-24 and this ADR call. `STALE_AGE_THRESHOLD_S`/`N_INVALID_CONSECUTIVE_THRESHOLD` are both explicitly flagged first-guess constants, not final — real tuning is the dedicated dropout-scenario task's job, not this one's. The full perception → MPC → bridge chain is still not wired end-to-end; that follows now that both this and ADR-26's `ros2 run` fix are resolved.
 
 **Artifacts:** `carsim_bridge/carsim_bridge/mpc_node.py`, `tests/test_mpc_node.py`.
+
+---
+
+## ADR-28 — ONNX export approach for the perception CNN (M4)
+
+**Context:** M4 requires an ONNX export of the perception CNN ahead of INT8 quantization. A read-only investigation confirmed export feasibility and surfaced blocking dependency gaps on both the Mac and the VM.
+
+**Decision:**
+- **Exporter:** the dynamo-based exporter (`torch.onnx.export(dynamo=True)`), not the legacy TorchScript path. It reuses the `torch.export` tracing already verified safe (clean op histogram, eager-vs-exported diff `0.0`), and is PyTorch's forward-supported path.
+- **Opset:** pinned explicitly to opset 20 (dynamo's resolved default) rather than left at `None`. Compatibility against the pinned ONNX Runtime version is re-verified in task 3.
+- **Axes:** batch fixed at 1, matching the real single-frame deployment path on the robot. H/W is structurally fixed at 80×160 by `fc1.in_features=1600` and cannot be made dynamic.
+- **Outputs:** export only the `(N,4)` prediction head. `b3_features` is dropped from the graph — it is not consumed by `perception_node` today.
+- **Standardization:** stays outside the graph per NFR-8, unchanged — the export script traces `forward()` as-is.
+- **Placement and versions:** export and validation run on the Mac only. `onnxruntime==1.23.2` is pinned on both machines (added to `requirements-sim.txt` and `requirements_vm.txt`); the Mac additionally gets `onnx==1.23.0` and `onnxscript==0.7.2` (added to `requirements-sim.txt` only). This avoids the numpy 1.26.4 → 2.5.3 upgrade the full `onnx` package would force on the ROS2 venv via `ml_dtypes`.
+- **Provenance:** the checkpoint md5 (`44d7c52202ba013cd86a7c12b971d402`, independently confirmed by reproducing ADR-18's metrics) is embedded as `metadata_props` in the exported ONNX file and recorded here, since no md5 of record existed anywhere before.
+- **Artifact tracking:** `.onnx` files are added to `.gitignore` (only `*.onnx.tmp` was excluded before), consistent with the existing checkpoint exclusion — regeneration is documented in the M4 pipeline write-up (task 7) instead.
+
+**Consequence:** nothing can run yet — `onnx` is absent on both machines; installing the pinned versions above is the first implementation step, not part of this investigation. Pillow differs between Mac (12.3.0) and VM (10.2.0); whether that affects preprocessing output bit-for-bit is unverified and matters for task 3's equivalence tolerance, not this export step.
+
+---
+
+## ADR-29 — ONNX export equivalence: the difference is float32 noise, tolerance set per output
+
+**Context:** FR-14 requires PyTorch and ONNX Runtime outputs to coincide within tolerance; ADR-28 left the check, and the tolerance, to this task. Measured on the real checkpoint (md5 `44d7c52202ba013cd86a7c12b971d402`) over **all 4000 images** of `data/dataset_v0`, not a sample: 1508 near a curvature transition (`dist_to_next_transition <= L_usable`, ADR-18's definition, 41.8% of the loop), 2092 away from one, 400 off-lane. The same preprocessed tensor goes into both backends. Mac (Apple M1), torch 2.13.0, onnxruntime 1.23.2 (CPU provider), opset 20 — which loads and runs, closing ADR-28's compatibility check. Note that every test and val sample is near-transition or off-lane (ADR-9's split): a test-split-only comparison would never have exercised the away-from-transition case.
+
+**Measured** (absolute difference on the network's own outputs: normalized units, confidence as a logit):
+
+| Output | max | mean | max near | max away | max off-lane | max, physical |
+|---|---|---|---|---|---|---|
+| e_y | `6.56e-7` | `6.07e-8` | `4.17e-7` | `6.56e-7` | `3.80e-7` | `2.6e-7 m` |
+| e_psi | `3.24e-7` | `6.81e-8` | `2.98e-7` | `3.24e-7` | `3.20e-7` | `1.6e-7 rad` |
+| kappa | `3.58e-7` | `7.04e-8` | `3.58e-7` | `3.58e-7` | `3.28e-7` | `1.2e-7 1/m` |
+| conf logit | `7.15e-6` | `9.61e-7` | `4.77e-6` | `4.77e-6` | `7.15e-6` | — |
+
+No dependence on transition proximity, no discrete jumps (max is at most 2.8x the 99th percentile on every output), and no `valid` flag flips at the 0.5 confidence threshold (the closest sample sits 0.15 away from it).
+
+**Source: float32 rounding in general, not BatchNorm fusion specifically.** The expectation going in was that the exporter's BatchNorm-into-Conv fusion would explain most of the difference. It does not. Mean difference on e_y: fusion alone (PyTorch, fused vs unfused) `5.7e-8`; change of runtime alone (an ONNX export that keeps BatchNorm, vs PyTorch) `5.2e-8`; both together (the shipped file) `6.1e-8`. The other outputs behave the same way. Any change to the order of float32 evaluation produces the whole magnitude, so removing fusion would not shrink it. The exporter's fused weights match PyTorch's own fusion to about one float32 rounding step, and the two fully-connected layers' weights are bit-identical to the checkpoint. Against a float64 evaluation of the same network, neither backend is the inaccurate one: ONNX's mean error is slightly lower than PyTorch's on all four outputs (e_y `4.4e-8` vs `4.6e-8`), and their maxima are within about 10% of each other, in both directions. Also measured: ONNX Runtime's output depends on its intra-op thread count (up to `3.0e-7`, logit `2.9e-6`, one thread vs default), while PyTorch's did not (1 vs 4 threads, identical). Bit-exactness is therefore not a usable criterion.
+
+**Decision:** per-output absolute tolerance — **e_y `4e-6`, e_psi `5e-6`, kappa `4e-6`, conf logit `7e-5`** (physically `1.6e-6 m`, `2.5e-6 rad`, `1.3e-6 1/m`). Rule: the geometric mean of two measured bounds, rounded to one significant figure.
+- Noise envelope, the largest difference across every legitimate float32 variant measured (ONNX Runtime at 1, 2, 3, 4, 6 and 8 threads, fusion on and off, either runtime): `6.6e-7`, `5.7e-7`, `5.5e-7`, `9.5e-6`. This includes variants measured once during the investigation that the committed script does not repeat.
+- Smallest injected export defect, BatchNorm's epsilon dropped in the last conv layer only (250 images): `2.8e-5`, `3.7e-5`, `3.3e-5`, `5.6e-4`.
+
+That leaves at least 6x on each side. With that same defect injected at export time, the committed test fails on all four outputs.
+
+**Preprocessing across machines: not part of this tolerance, and still open.** Both backends receive the identical tensor in one process, so a Pillow or numpy difference cannot reach this comparison; padding the tolerance for it would only blunt the test. The separate question is whether the VM builds the same input tensor as the Mac. Version effect: ruled out on the Mac — Pillow 10.2.0 + numpy 1.26.4 (the VM's versions) against 12.3.0 + 2.2.6 give byte-identical decoded pixels, resized images and float32 tensors on all 4000 frames. Build effect (the VM's own Linux/aarch64 Pillow and numpy): not measured, the VM was unreachable. Open until the same stage-by-stage hash comparison runs there.
+
+**Consequence:** FR-14's equivalence check passes on the Mac. `tests/test_onnx_equivalence.py` enforces the tolerance on 300 images (100 per bucket) and skips without the checkpoint, dataset or ONNX stack; `perception/model/verify_onnx_equivalence.py` repeats the full-dataset measurement. A new checkpoint, or a torch, onnxscript or onnxruntime upgrade, calls for re-running that script. Not covered: ONNX Runtime on the VM (installed per ADR-28, different CPU) has not been compared against anything. This is an FP32 equivalence bound, not an acceptance criterion for INT8.
+
+**Artifacts:** `perception/model/verify_onnx_equivalence.py`, `tests/test_onnx_equivalence.py`.
+
+**Update — VM preprocessing check, closing the open item above.** Run once the VM was reachable. All 4000 dataset frames were streamed from the Mac to the VM, which ran the repository's own `preprocess.py` (byte-identical file on both machines, as is `cnn_input_config.json`) under the Ubuntu apt builds `perception_node` loads (`python3-pil 10.2.0-1ubuntu1.3`, `python3-numpy 1.26.4`, Python 3.12.3, Linux aarch64), compared with Pillow 12.3.0, numpy 2.2.6, Python 3.10.11 on the Mac. **Byte-identical on 4000/4000 frames at every stage:** decoded pixels, resized uint8 image, final float32 tensor. The same run with only the Mac side's standardization epsilon altered (`1e-6` to `1e-5`) reported 4000/4000 tensor mismatches, so the comparison does detect a difference. The node builds its image from raw `rgb8` bytes, not from a PNG: all dataset frames are RGB, and the existing tests asserting that path is byte-identical to the direct one pass on the VM (synthetic frames; the two real-image variants skip there). The VM therefore builds the same input tensor as the Mac, and the tolerance above is unchanged. This holds for these versions: a Pillow or numpy upgrade on either machine calls for repeating the comparison, which was a one-off script, not kept in the repository. Still not covered: ONNX Runtime inference on the VM.
+
+---
+
+## ADR-30 — INT8 static quantization: output layer kept in float, cost measured against ground truth
+
+**Context:** FR-15 and FR-16 require an INT8 version of the perception CNN and a comparison with FP32 on accuracy, latency and size (closed-loop behaviour is a separate task). Decided before this entry: static post-training quantization with `onnxruntime.quantization.quantize_static()`, QDQ format, per-channel weights, applied to ADR-28's exported file. Everything below that is a parameter was measured on this model and dataset first.
+
+**Data discipline.** Calibration draws from the train split only. Size, method and other choices were made on a selection set that never includes the test split: val (706 near-transition, 76 off-lane) plus 522 held-back train images away from any transition. Final numbers come from a report set: the test split (348 near, 36 off-lane) plus another 522 held-back train "away" images. The held-back sets exist because **val and test contain no away-from-transition pose at all** (a consequence of ADR-9's split: every valid val and test pose is within `L_usable` of a transition, at most 2.34 m and 0.75 m respectively); calibration never sees them, but the FP32 model did, in training. A render and its mirror twin always stay in the same set. Preprocessing is ADR-29's own code path.
+
+**Finding: quantizing every layer is dominated by the last one.** The graph's single output tensor holds three regression values (about ±1.2) and the confidence logit (about -9 to +19), so one INT8 scale covers all four: with the range MinMax picks on 1000 images, `[-9.4, 18.7]`, the step is 0.11 normalized units, i.e. **44 mm for e_y** and 3.2 degrees for e_psi. Leaving only that 128→4 layer in float cuts the mean INT8-vs-FP32 e_y difference by 75% (12.2 → 3.1 mm); doing the same for any other single layer changes it by at most a few percent. It also explains an odd result: with every layer quantized, accuracy got *worse* with more calibration images (e_y MAE delta +2.0 mm at 50, +3.4 mm at 1000), because a larger set meets a larger logit and coarsens the step.
+
+**Decision:**
+- **Output layer in float** (`nodes_to_exclude`), everything else INT8. The executed graph is 8 `QLinearConv`, 1 `QGemm`, 1 float `Gemm`.
+- **Calibration method:** Percentile at 99.999 (ONNX Runtime's default, pinned). Lower e_y delta than MinMax at every size, and better than 99.9, 99.99 and 100. Entropy at the available defaults is a no-op: every scale and zero point identical to MinMax.
+- **Activations:** `QInt8`. `QUInt8` gives bit-identical outputs and is 7-10% slower on this machine.
+- **Calibration size: 500**, seed 0, train only: 188 near-transition, 262 away, 50 off-lane. Stratified, because a uniform draw from train would hold about 18% near-transition valid poses against the loop's 41.8% (ADR-18). Off-lane at its 10% dataset share.
+
+**Calibration convergence** (selection set, INT8 minus FP32 MAE, mean ± std over 5 draws):
+
+| Images | e_y (mm) | e_psi (deg) | curvature (1/m) |
+|---|---|---|---|
+| 50 | +0.07 ± 0.12 | -0.007 ± 0.002 | +0.00015 |
+| 100 | +0.14 ± 0.15 | -0.008 ± 0.006 | +0.00020 |
+| 200 | +0.16 ± 0.08 | -0.004 ± 0.003 | +0.00015 |
+| 500 | +0.26 ± 0.08 | -0.004 ± 0.004 | +0.00014 |
+| 1000 | +0.25 ± 0.08 | -0.000 ± 0.003 | +0.00012 |
+
+The e_y delta stops moving at 500 and the spread between draws roughly halves after 100. The whole size effect is under 1% of the FP32 error (24.7 mm on this set), so size matters far less than which layers are quantized. The slightly lower delta at 50 was not chosen: it is noisier, and picking it would be picking the luckiest number.
+
+**Accuracy against ground truth** (M2's `physical_metrics()` and ADR-18's curvature `mae()`; the FP32 figures on the test split reproduce M2's `results.md`):
+
+| Set | Model | e_y MAE / p95 (mm) | e_psi MAE / p95 (deg) | curvature MAE (1/m) | confidence accuracy |
+|---|---|---|---|---|---|
+| near transition (test, 348) | FP32 | 21.59 / 53.05 | 3.319 / 7.538 | 0.0214 | 1.000 |
+| | INT8 | 22.09 / 55.56 | 3.271 / 7.438 | 0.0219 | 1.000 |
+| | INT8, every layer | 24.49 / 63.60 | 3.382 / 7.638 | 0.0227 | 1.000 |
+| away (held back, 522) | FP32 | 15.11 / 40.47 | 0.989 / 2.511 | 0.0136 | 1.000 |
+| | INT8 | 15.47 / 39.50 | 1.025 / 2.569 | 0.0136 | 1.000 |
+| | INT8, every layer | 19.25 / 46.63 | 1.221 / 3.005 | 0.0146 | 1.000 |
+| off-lane (test, 36) | all three | — | — | — | 1.000 |
+
+No `valid` flag differs between FP32 and INT8 on any set. As in ADR-11 finding 5, these are in-distribution numbers, not generalization.
+
+**Systematic shift: present, small.** On near-transition e_y, and on e_psi and curvature in both buckets, the mean signed INT8-FP32 difference keeps its sign across all 5 calibration draws, so it belongs to the quantized network rather than to the images chosen. Away-from-transition e_y changes sign between draws: noise. Sizes are at most 2.4% of the FP32 error for that output: e_y `-0.36 mm` near transitions (`+0.06` away), e_psi `-0.009` and `-0.006` degrees, curvature `+0.0001` near and `-0.0003` away.
+
+**Tail: the thing to watch.** Per frame, INT8 differs from FP32 in e_y by 2 mm at the median and about 10 mm at p95, but up to `45 mm` near transitions and `70 mm` away from them. Mirror twins show the same effect, so it is tied to image content, and these are mostly frames where FP32 was already weak. p99 error against truth barely moves (95 → 97 mm near, 81 → 83 mm away) and the near-transition maximum is unchanged (169 → 170 mm), but **the worst-case e_y error on the away set grows from 113 to 145 mm**.
+
+**Latency — Apple M1 (ARM64, NEON) numbers, NOT Raspberry Pi 5 numbers.** ONNX Runtime CPU, batch 1, inference only (no preprocessing), n=1000 per model and setting after warm-up, on AC power. The machine was never idle (1-minute load roughly 3.5 to 7); the table is one of the quieter runs.
+
+| Threads | FP32 mean ± std (ms) | INT8 mean ± std (ms) | median speed-up |
+|---|---|---|---|
+| default | 0.463 ± 0.046 | 0.160 ± 0.016 | 2.87x |
+| 1 | 1.121 ± 0.019 | 0.376 ± 0.009 | 2.99x |
+
+Across four runs the median speed-up was 2.87x to 3.09x with default threads and 2.98x to 3.03x with one. The INT8 median barely moved (0.157 to 0.158 ms, default threads); FP32's rose from 0.452 to 0.489 ms in the most loaded run. Read it as "about 3x".
+
+**Size:** FP32 `1,707,307` bytes, INT8 `461,704` bytes, **3.70x** smaller (quantizing the last layer too would save under 1 kB more).
+
+**Consequence:** `perception/model/quantize_onnx.py` writes the INT8 model (git-ignored, with checkpoint md5 and calibration settings in its metadata); `benchmark_int8.py` reproduces these accuracy, latency, size and convergence numbers; of the comparisons behind the choices, calibration method, activation accuracy and the every-layer variant are repeatable through its `--convergence` options, while the percentile values, the leave-one-layer-out test, the `QUInt8` timing and the per-draw check of the shift's sign were one-off runs. A new checkpoint or an ONNX Runtime upgrade calls for re-running both. Not covered: closed-loop behaviour, any Raspberry Pi figure, INT8 inference on the VM. The frame-to-frame differences and the longer tail are what the closed-loop comparison should look at.
+
+**Artifacts:** `perception/model/quantize_onnx.py`, `perception/model/benchmark_int8.py`, `tests/test_quantize_onnx.py`.
+
+---
+
+## ADR-31 — Closed loop, FP32 vs INT8: no measurable tracking difference in nominal driving; the large-offset tail stays untested
+
+**Context:** FR-16 requires the FP32/INT8 comparison to include closed-loop behaviour. ADR-30 measured static images only, and left a per-frame tail (worst-case e_y error on the away set 113 → 145 mm) for this comparison.
+
+**Backend switch.** `perception_node` gains two ROS parameters, `backend` (`'torch'`, the default, or `'onnx'`) and `onnx_path`. An ONNX Runtime session is wrapped in `LaneCNN`'s calling convention, so `run_inference()` and preprocessing are the same code for both. `onnxruntime` is imported inside `load_onnx_model`, a deliberate exception to the imports-at-top convention: the default process must not load it (a test asserts this). Default behaviour is unchanged, startup log line included. An unknown backend, or `onnx` without a model file, refuses to start.
+
+**Finding before running: the default sim no longer renders what the model was trained on.** Commit `a8535b5` (Sep 17) replaced the scene's light, after the dataset was rendered and after the M3 runs (Sep 14). The previous scene reproduces the dataset 2000/2000 frames byte for byte; the current one matches none. FP32 over the 2000 base poses, previous → current scene: e_y MAE near/away a transition 26.0/16.3 → 28.4/20.3 mm, curvature 0.026/0.014 → 0.031/0.023 1/m, off-lane views judged valid 1/200 → 25/200. INT8 behaves the same in both. **All runs below use the previous scene** (`git show a8535b5^:sim/models/car.xml`, passed with `sim_server.py --model`); live frames on the VM match it (mean pixel difference 0.35/255, against 9.4 for the current scene). The lighting is not changed by this entry. No other behaviour change on the headless path since M3 was found (the runtime diffs are log text, line splits, unused variables and viewer flags).
+
+**Method.** M3's launch sequence, `chain_monitor.py --laps 24`, four arms back to back: FP32 PyTorch, FP32 ONNX Runtime, INT8 ONNX Runtime (ADR-30's model), FP32 PyTorch again. The FP32 ONNX arm separates the change of runtime from quantization; the two PyTorch arms give run-to-run noise, from that single pair. Mac on AC and kept awake, no sleep or display event, simulator real-time factor 1.00-1.01.
+
+| 24 laps each | FP32 torch | FP32 ONNX | INT8 ONNX | FP32 torch (again) | M3 (Sep 14) |
+|---|---|---|---|---|---|
+| \|e_y\| mean (mm) | 17.11 | 17.04 | 17.22 | 17.27 | 17.2 |
+| \|e_y\| p99 (mm) | 65.5 | 65.1 | 65.0 | 66.3 | — |
+| \|e_y\| max (mm) | 68.1 | 67.8 | 67.5 | 68.7 | 68.9 |
+| \|e_y\| max, away from transition (mm) | 58.7 | 58.6 | 57.5 | 58.8 | — |
+| \|e_psi\| max (deg) | 5.39 | 5.39 | 5.36 | 5.40 | 5.81 |
+| solve failures | 0 | 0 | 0 | 0 | 0 |
+| invalid frames | 0 | 0 | 0 | 0 | — |
+| staleness fallback warnings | 9 | 3 | 2 | 1 | 32 |
+
+**The M3 baseline reproduces**, including its curvature near/far error ratio computed with M3's own split (nearest join < 2.42 m): 0.0184/0.0106 1/m, ratio 1.74, against M3's 0.0184-0.0186 / 0.0104-0.0112.
+
+**INT8 is stable and its tracking is not distinguishable from FP32's.** Its mean |e_y| lies between the two identical FP32 runs; its p99 and maximum are slightly below all FP32 runs. Its *perception* error against truth is slightly worse (ADR-18 split, e_y near/away 31.70/13.40 mm against 31.43-31.51/13.12-13.16; curvature away 0.0104 against 0.0098 1/m), too little to show in tracking.
+
+**Identical-frame replay.** The poses logged in the FP32 run (27,032) and in the INT8 run (27,022) were re-rendered, and both ONNX models run on the same frames: |INT8 - FP32| in e_y 1.8 mm mean, p99 at most 9.9 mm, maximum 14.9 mm, no frame above 20 mm, no `valid`-flag disagreement. Curvature has a signed offset of -0.0005 1/m on both pose sets, about 0.2% of the track's curvature. Replayed frames are close to, not identical to, the live ones (median 3.5 to 3.7 mm in e_y from what the node published: the pose is logged on receipt, not at capture).
+
+**The tail is not tested, by construction.** Of 1414 dataset poses checked (valid, not used for calibration), the 21 where INT8 and FP32 differ by more than 20 mm all have |e_y| of at least 0.133 m; the closed loop never exceeded 0.069 m. These runs neither confirm nor refute ADR-30's worst case: it belongs to large-offset poses, which arise only in a disturbance or a recovery, and no current harness produces one. **Open.**
+
+**Dropout test** (M3's 27 scripted trials, same scene): FP32 26/27, INT8 25/27, no solve failures. Every miss is the 140 ms staleness trial crossing the 150 ms threshold (age about 170 ms once the pipeline's own lag is added), the boundary case M3 documented. One versus two of three boundary trials is not a difference three repetitions can resolve.
+
+**Timing on the VM, in the live chain** (median forward pass; not a Raspberry Pi): FP32 torch 3.7 and 3.3 ms, FP32 ONNX 2.0 ms, INT8 0.63 ms. ONNX Runtime's INT8 output on the VM is bit-identical to the Mac's (200 frames), which closes ADR-30's "INT8 inference on the VM" item.
+
+**Consequence:** in this simulator and in nominal driving, INT8 shows no closed-loop cost. FP32 PyTorch stays the default. `control/mpc/compare_runs.py` reproduces the table and the replay from the run logs, which are on the VM (`~/m4_runs`), not in git. The launch script, the lighting comparison, the M3-split ratio, the tail-pose count and the dropout scoring were one-off scripts, not kept in the repository. Still open: the large-offset tail; the default scene's lighting; any Raspberry Pi figure; right turns, which this left-turn-only loop never exercises in closed loop.
+
+**Artifacts:** `carsim_bridge/carsim_bridge/perception_node.py`, `carsim_bridge/carsim_bridge/perception_inference.py`, `control/mpc/compare_runs.py`, `tests/test_perception_inference.py`, `tests/test_perception_node.py`, `tests/test_compare_runs.py`.
+
+---
+
+## ADR-32 — The simulator's default lighting is the dataset's lighting again
+
+**Context:** ADR-31 found that the default scene no longer rendered what the perception model was trained on, and worked around it by passing the earlier scene file by hand. A fresh clone therefore ran the model out of distribution.
+
+**What diverged:** one light element in `sim/models/car.xml`. The dataset was rendered with a spotlight (MuJoCo's default light type; diffuse 0.9, specular 0.1, no ambient). Commit `a8535b5` (Sep 17) made it directional with ambient 0.3, diffuse 0.8, specular 0.2. The two compiled models differ in exactly four fields, all on that light. There is no separate data-collection scene: `render_dataset_images.py` and `sim_server.py` read the same file, so re-running the renderer after that commit would also have produced a different dataset.
+
+**Since when and why:** a deliberate change "for the first MVP demo", committed with the chase camera. The spotlight really does leave the far track dark: mean brightness of the CNN's crop in the dataset is 65 of 255 within 3 m of the origin and about 20 beyond 6 m, on a track reaching 14.2 m. The change did not account for the model's camera reading the same light.
+
+**Decision:** restore the original light. Not taken: keeping the bright light and regenerating the dataset and retraining (invalidates the checkpoint, the ONNX and INT8 files and the numbers in ADR-29 to ADR-31), or adding a second scene file for demos (a copy of the whole scene that can drift).
+
+**Guard:** `tests/test_default_scene.py` pins the light, and where the dataset exists renders 40 of its poses, near to far, and compares them with the stored images. It failed on the demo light (9.4 of 255 on the first frame) and passes now.
+
+**Verified**, same check before and after (2000 base dataset poses rendered with the default scene, FP32 model, M2's `physical_metrics()`):
+
+| Default scene | before | after |
+|---|---|---|
+| frames byte-identical to the dataset | 0/2000 | 2000/2000 |
+| off-lane views judged `valid` | 25/200 | **1/200** |
+| e_y MAE near / away from a transition (mm) | 28.4 / 20.3 | 26.0 / 16.3 |
+
+With `sim_server.py` started with no `--model`, a live camera frame on the VM is 0.35 of 255 from the dataset's scene and 9.36 from the demo-light one. **Closed loop**, 3 laps with every default, against the first 3 laps of ADR-31's two FP32 runs: |e_y| mean 17.28 mm (17.19, 17.27), max 68.46 (68.06, 68.65); perception e_y error near/away 31.56/13.19 mm (31.24-31.54 / 13.13-13.14); no solve failure, no invalid frame. Four staleness warnings, all within one 30 ms stall.
+
+**Consequence:** the default sim is in distribution, so M3's and ADR-31's closed-loop results apply to it. The demo view is darker away from the start again. `docs/Robot_demo1.mp4`, linked from the README, was recorded under the demo light and no longer looks like what a clone shows. A brighter presentation scene must be passed explicitly with `--model` and never become the default. The model's sensitivity to lighting is not addressed: that needs lighting variation in the training data (ADR-11 finding 6).
+
+**Artifacts:** `sim/models/car.xml`, `tests/test_default_scene.py`.
+
+---
+
+## ADR-33 — No pruning in M4 (recorded when the pipeline was documented)
+
+**Context:** M4 optimized the perception CNN by INT8 quantization only. No entry in this log recorded why pruning was not part of it; the gap was found while writing the pipeline documentation, and this entry is dated to that point, not backdated. No pruning experiment was run, so nothing here is a measured comparison.
+
+**Reasons:**
+- The model was already small before any optimization: 417,940 parameters and 33.2 M MACs (`count_params`/`count_macs`), sized by hand in M2.
+- INT8 alone gave a 3.70x smaller file and about 3x faster inference on the Mac (ADR-30) with no measurable closed-loop cost (ADR-31). In the live chain on the VM the INT8 forward pass takes 0.63 ms against a 40 ms camera period, so inference latency is not what limits this system.
+- Zeroing individual weights does not make the dense convolution kernels of ONNX Runtime's CPU provider faster.
+- Removing whole channels would change the architecture: retraining, a new export and calibration, and the closed-loop comparison again.
+
+**Decision:** no pruning.
+
+**Consequence:** what pruning would have gained on this model is unknown. Revisit if a target measurement (no Raspberry Pi figure exists yet) shows inference too slow, or if the model grows for a harder domain.
+
+---
+
+## ADR-34 — Model files are distributed as a GitHub Release; the dataset is regenerated, not distributed
+
+**Context:** checkpoints, ONNX files and the dataset are git-ignored, so a fresh clone cannot run the chain. Measured while testing the reproduce steps on a fresh clone:
+- The three dataset scripts rebuild `labels.csv` and `labels_v0_pointwise.csv` byte-identically and all 4000 images pixel-identically, on the Mac that made the originals.
+- `train.py --skip-ablation` in that clone reproduced the checkpoint bit for bit (md5 `44d7c52202ba013cd86a7c12b971d402`, MPS, 8.3 min).
+- The exported ONNX files carry node metadata with stack traces that include the exporting machine's home directory (75 lines in the FP32 file, 40 in INT8).
+
+**Decision:**
+- Release tag `models-v1` with four files: the checkpoint, the ADR-14 baseline checkpoint that `analyze_adr18_retrain.py` compares against, and the FP32 and INT8 ONNX files.
+- `tools/prepare_release.py` builds the bundle. It removes the ONNX node metadata, requires bit-identical ONNX Runtime outputs on 20 random inputs, and rejects any file containing a home-directory path.
+- SHA-256 sums are tracked in `docs/models.sha256`, so a download is checked against the repository and not against the release page.
+- The dataset is not published.
+
+**Consequence:** the released ONNX files are not byte-identical to the ones ADR-28 and ADR-30 measured (1,679,751 and 445,445 bytes against 1,707,307 and 461,704), only identical in outputs. Exact reproduction of the dataset and training has been checked on one machine only. A new checkpoint needs a new tag and new sums. The release itself has to be published by hand.
+
+---
+
+## ADR-35 — The demo video is re-rendered offline from a logged run
+
+**Context:** the earlier demo video was recorded with the live viewer under a brighter light, which ADR-32 showed puts the model out of distribution. The dataset lighting is correct for the camera but leaves the far end of the track hard to see in an external view.
+
+**Decision:** `tools/record_run.py` logs, on the VM, the camera frames perception received with odometry, lane state and commands. `tools/render_demo_video.py` then renders, on the Mac, a chase view from the logged poses with one added light. The inset shows the logged frames unchanged, and a caption burned into the video says which is which.
+
+**Consequence:** the chase view is a visualization of a real run, not footage of what the simulator drew during it. The camera input is the real one. `docs/Robot_demo1.mp4` is no longer linked from the README.

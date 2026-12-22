@@ -102,6 +102,34 @@ def load_model(checkpoint_path: str, device: torch.device) -> torch.nn.Module:
     return model
 
 
+class OnnxBackend:
+    """An ONNX Runtime session with LaneCNN's calling convention, so both
+    backends share run_inference() and its preprocessing (ADR-31)."""
+
+    def __init__(self, session):
+        self.session = session
+        self.input_name = session.get_inputs()[0].name
+
+    def __call__(self, x: torch.Tensor):
+        out = self.session.run(None, {self.input_name: x.cpu().numpy()})[0]
+        return torch.from_numpy(out), None
+
+
+def load_onnx_model(onnx_path: str) -> OnnxBackend:
+    """The opt-in ONNX backend. Like load_model, refuses to start without
+    the file rather than publish anything else."""
+    if not os.path.isfile(onnx_path):
+        raise FileNotFoundError(
+            f"No ONNX model at {onnx_path!r}. backend:=onnx needs onnx_path "
+            "set to a file from perception/model/export_onnx.py or "
+            "quantize_onnx.py, copied to this machine."
+        )
+    # Imported here on purpose: the default backend must not load it.
+    import onnxruntime as ort
+    return OnnxBackend(ort.InferenceSession(
+        onnx_path, providers=["CPUExecutionProvider"]))
+
+
 def run_inference(
         model: torch.nn.Module, pil_img: PILImage.Image,
         device: torch.device):

@@ -35,8 +35,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from carsim_msgs.msg import LaneState  # noqa: E402
 from carsim_bridge.clock_utils import AgeCalibrator  # noqa: E402
 from carsim_bridge.perception_inference import (  # noqa: E402
-    DEFAULT_CHECKPOINT, distribution_stats, load_model, ros_image_to_pil,
-    run_inference,
+    DEFAULT_CHECKPOINT, distribution_stats, load_model, load_onnx_model,
+    ros_image_to_pil, run_inference,
 )
 
 
@@ -51,6 +51,9 @@ class PerceptionNode(Node):
         # 0.5, reviewed but left unjustified (ADR-23's Consequence).
         self.declare_parameter('confidence_threshold', 0.5)
         self.declare_parameter('device', 'cpu')
+        # 'torch' is the default and M3's path; 'onnx' is opt-in (ADR-31).
+        self.declare_parameter('backend', 'torch')
+        self.declare_parameter('onnx_path', '')
         # Frame count, not a time window: stays correctly sized even if
         # the achieved rate differs from the nominal one.
         self.declare_parameter('stats_window_frames', 500)
@@ -62,7 +65,19 @@ class PerceptionNode(Node):
         threshold_param = self.get_parameter('confidence_threshold')
         self.confidence_threshold = threshold_param.value
         self.device = torch.device(self.get_parameter('device').value)
-        self.model = load_model(checkpoint_path, self.device)
+        backend = self.get_parameter('backend').value
+        if backend == 'torch':
+            self.model = load_model(checkpoint_path, self.device)
+            source = f'checkpoint={checkpoint_path}'
+        elif backend == 'onnx':
+            onnx_path = self.get_parameter('onnx_path').value
+            self.model = load_onnx_model(onnx_path)
+            source = f'onnx={onnx_path}'
+            meta = self.model.session.get_modelmeta().custom_metadata_map
+            self.get_logger().info(f'onnx model metadata: {meta}')
+        else:
+            raise ValueError(
+                f"backend must be 'torch' or 'onnx', got {backend!r}")
         window_param = self.get_parameter('stats_window_frames')
         self.stats_window_frames = window_param.value
         self.stats_output_path = self.get_parameter(
@@ -92,7 +107,7 @@ class PerceptionNode(Node):
         self._age_calibrator = AgeCalibrator()  # ADR-25
 
         self.get_logger().info(
-            f'perception_node active  checkpoint={checkpoint_path}  '
+            f'perception_node active  {source}  '
             f'device={self.device}')
 
     def on_image(self, msg: Image):

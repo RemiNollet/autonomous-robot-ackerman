@@ -32,6 +32,10 @@ from sensor_msgs.msg import Image  # noqa: E402
 import carsim_bridge.perception_node as pn  # noqa: E402
 from perception.model.lane_cnn import LaneCNN  # noqa: E402
 
+INT8_MODEL = os.path.join(
+    os.path.dirname(__file__), "..", "perception", "model", "onnx",
+    "lane_cnn_width1.0_best_int8.onnx")
+
 
 @pytest.fixture
 def tmp_checkpoint(tmp_path):
@@ -209,5 +213,57 @@ def test_age_calibration_handles_sim_clock_vs_wall_clock_offset(
         # multi-decade number just because sec=5 is nowhere near actual
         # epoch time -- it should stay a small, sane age.
         assert 0.0 <= node._age_samples[1] < 1.0
+    finally:
+        node.destroy_node()
+
+
+def test_default_backend_is_the_torch_model(tmp_checkpoint):
+    node = pn.PerceptionNode(parameter_overrides=[
+        Parameter('checkpoint_path', value=tmp_checkpoint),
+    ])
+    try:
+        assert node.get_parameter('backend').value == 'torch'
+        assert isinstance(node.model, LaneCNN)
+    finally:
+        node.destroy_node()
+
+
+@pytest.mark.parametrize('overrides,error', [
+    ({'backend': 'tensorrt'}, ValueError),
+    ({'backend': 'onnx'}, FileNotFoundError),
+])
+def test_bad_backend_choice_refuses_to_start(
+        tmp_checkpoint, overrides, error):
+    """Never fall back silently: an unknown backend, or onnx without a
+    model path, must stop the node."""
+    params = {'checkpoint_path': tmp_checkpoint, **overrides}
+    with pytest.raises(error):
+        pn.PerceptionNode(parameter_overrides=[
+            Parameter(k, value=v) for k, v in params.items()])
+
+
+@pytest.mark.skipif(not os.path.exists(INT8_MODEL),
+                    reason="INT8 model not deployed on this machine")
+def test_onnx_backend_publishes_lane_state():
+    node = pn.PerceptionNode(parameter_overrides=[
+        Parameter('backend', value='onnx'),
+        Parameter('onnx_path', value=INT8_MODEL),
+    ])
+    try:
+        published = []
+        node.pub.publish = published.append  # capture, no live graph
+        rng = np.random.default_rng(1)
+        msg = Image()
+        msg.height, msg.width = 240, 320
+        msg.encoding, msg.step = 'rgb8', 320 * 3
+        msg.data = rng.integers(
+            0, 256, size=(240, 320, 3), dtype=np.uint8).tobytes()
+        node.on_image(msg)
+
+        assert len(published) == 1
+        out = published[0]
+        assert all(math.isfinite(v) for v in (
+            out.lateral_error, out.heading_error, out.curvature))
+        assert 0.0 <= out.confidence <= 1.0
     finally:
         node.destroy_node()
